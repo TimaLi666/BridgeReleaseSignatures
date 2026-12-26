@@ -1,5 +1,6 @@
-# SOURCE ONLY: owner-only manual workflow. Do not activate until owner access isolation and review verified.
+# SOURCE CANDIDATE ONLY: enable once only after owner verifies environment rule isolation.
 name: Approve release digest
+run-name: Release seq ${{ inputs.sequence }} digest ${{ inputs.manifest_digest }}
 on:
   workflow_dispatch:
     inputs:
@@ -16,10 +17,40 @@ concurrency:
   group: release-signing
   cancel-in-progress: false
 jobs:
+  review_request:
+    # No secret, no environment and no checkout. Review this exact immutable run.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.SIGNER_REVIEW_POLICY == 'owner-review-v2' && github.repository == 'TimaLi666/BridgeReleaseSignatures' && github.repository_owner == 'TimaLi666' && github.actor == 'TimaLi666' && github.triggering_actor == 'TimaLi666'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      digest: ${{ steps.request.outputs.digest }}
+      sequence: ${{ steps.request.outputs.sequence }}
+    steps:
+      - name: Validate and show exact release request
+        id: request
+        env:
+          REQUEST_DIGEST: ${{ inputs.manifest_digest }}
+          REQUEST_SEQUENCE: ${{ inputs.sequence }}
+          REQUEST_HEAD: ${{ github.sha }}
+          REQUEST_RUN: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set +x
+          python3 - <<'REQUEST'
+          import json, os, re
+          d=os.environ['REQUEST_DIGEST']; s=os.environ['REQUEST_SEQUENCE']
+          head=os.environ['REQUEST_HEAD']; run=os.environ['REQUEST_RUN']
+          if not re.fullmatch(r'[0-9a-f]{64}',d) or not re.fullmatch(r'[1-9][0-9]{0,9}',s) or not 1<=int(s)<2**31 or not re.fullmatch(r'[0-9a-f]{40}',head) or not re.fullmatch(r'[1-9][0-9]{0,31}',run):
+              raise SystemExit('REFUSED_INPUT_SCOPE')
+          with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:f.write('digest='+d+'\nsequence='+s+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+              f.write('Owner review of EXACT release request (no signature yet)\n\n```json\n'+json.dumps({'manifest_digest':d,'sequence':int(s),'head_sha':head,'run_id':run},sort_keys=True)+'\n```\n')
+          REQUEST
   sign:
+    needs: review_request
     # Necessary but NOT sufficient. Repo protections and required reviewer
     # environment must independently be verified, with no administrator bypass.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.SIGNER_ENABLED == 'true' && github.repository == 'TimaLi666/BridgeReleaseSignatures' && github.repository_owner == 'TimaLi666' && github.actor == 'TimaLi666' && github.triggering_actor == 'TimaLi666'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.SIGNER_REVIEW_POLICY == 'owner-review-v2' && github.repository == 'TimaLi666/BridgeReleaseSignatures' && github.repository_owner == 'TimaLi666' && github.actor == 'TimaLi666' && github.triggering_actor == 'TimaLi666' && needs.review_request.result == 'success' && needs.review_request.outputs.digest == inputs.manifest_digest && needs.review_request.outputs.sequence == inputs.sequence
     runs-on: ubuntu-latest
     timeout-minutes: 2
     environment: release-signing
@@ -27,8 +58,8 @@ jobs:
       - name: Sign only reviewed manifest digest
         # No checkout, external action, network fetch, private manifest or game data.
         env:
-          REQUEST_DIGEST: ${{ inputs.manifest_digest }}
-          REQUEST_SEQUENCE: ${{ inputs.sequence }}
+          REQUEST_DIGEST: ${{ needs.review_request.outputs.digest }}
+          REQUEST_SEQUENCE: ${{ needs.review_request.outputs.sequence }}
           OWNER_PUBLIC_FINGERPRINT: ${{ vars.OWNER_PUBLIC_FINGERPRINT }}
           PRIVATE_KEY_B64: ${{ secrets.RELEASE_SIGNER_KEY_B64 }}
         shell: bash
