@@ -1,0 +1,78 @@
+# SOURCE ONLY: owner-only manual workflow. Do not activate until owner access isolation and review verified.
+name: Approve release digest
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_digest:
+        description: "Exact approved lowercase SHA256 digest"
+        required: true
+        type: string
+      sequence:
+        description: "Private manifest sequence, for review correlation"
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: release-signing
+  cancel-in-progress: false
+jobs:
+  sign:
+    # Necessary but NOT sufficient. Repo protections and required reviewer
+    # environment must independently be verified, with no administrator bypass.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == '1' && vars.SIGNER_ENABLED == 'true' && github.repository == 'TimaLi666/BridgeReleaseSignatures' && github.repository_owner == 'TimaLi666' && github.actor == 'TimaLi666' && github.triggering_actor == 'TimaLi666'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    environment: release-signing
+    steps:
+      - name: Sign only reviewed manifest digest
+        # No checkout, external action, network fetch, private manifest or game data.
+        env:
+          REQUEST_DIGEST: ${{ inputs.manifest_digest }}
+          REQUEST_SEQUENCE: ${{ inputs.sequence }}
+          OWNER_PUBLIC_FINGERPRINT: ${{ vars.OWNER_PUBLIC_FINGERPRINT }}
+          PRIVATE_KEY_B64: ${{ secrets.RELEASE_SIGNER_KEY_B64 }}
+        shell: bash
+        run: |
+          set +x
+          python3 - <<'PY'
+          import base64, hashlib, hmac, json, os, re, subprocess, tempfile
+          from pathlib import Path
+          digest=os.environ.get('REQUEST_DIGEST','')
+          sequence=os.environ.get('REQUEST_SEQUENCE','')
+          fingerprint=os.environ.get('OWNER_PUBLIC_FINGERPRINT','')
+          encoded=os.environ.pop('PRIVATE_KEY_B64','')
+          if not re.fullmatch(r'[0-9a-f]{64}',digest) or not re.fullmatch(r'[1-9][0-9]{0,9}',sequence) or not 1<=int(sequence)<2**31 or not re.fullmatch(r'[0-9a-f]{64}',fingerprint):
+              raise SystemExit('REFUSED_INPUT_SCOPE')
+          if not 1<=len(encoded)<=16384:raise SystemExit('REFUSED_SIGNER_CONFIG')
+          try:
+              private=base64.b64decode(encoded,validate=True)
+          except Exception:raise SystemExit('REFUSED_SIGNER_CONFIG') from None
+          del encoded
+          if not 1<=len(private)<=8192:raise SystemExit('REFUSED_SIGNER_CONFIG')
+          try:
+              with tempfile.TemporaryDirectory(prefix='release-signer-') as td:
+                  root=Path(td);key=root/'private.pem';msg=root/'message';sig=root/'signature'
+                  with os.fdopen(os.open(key,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:f.write(private)
+                  del private
+                  env={'PATH':'/usr/bin:/bin','LANG':'C'}
+                  p=subprocess.run(['/usr/bin/openssl','rsa','-in',str(key),'-noout','-modulus','-passin','pass:'],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10,check=True)
+                  line=p.stdout.decode('ascii').strip()
+                  if not re.fullmatch(r'Modulus=[0-9A-Fa-f]{768}',line):raise ValueError()
+                  n=line.split('=',1)[1].lower()
+                  if int(n,16).bit_length()!=3072:raise ValueError()
+                  public={'algorithm':'rsa-pss-sha256','n':n,'e':65537}
+                  # Verify actual public exponent from standard public PEM text
+                  text=subprocess.run(['/usr/bin/openssl','rsa','-in',str(key),'-pubout','-passin','pass:'],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10,check=True).stdout
+                  out=subprocess.run(['/usr/bin/openssl','pkey','-pubin','-text','-noout'],input=text,env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=10,check=True).stdout
+                  if not re.search(rb'^Exponent: 65537 \(0x10001\)$',out,re.M):raise ValueError()
+                  fp=hashlib.sha256((json.dumps(public,sort_keys=True,separators=(',',':'),ensure_ascii=True)+'\n').encode('ascii')).hexdigest()
+                  if not hmac.compare_digest(fp,fingerprint):raise ValueError()
+                  msg.write_bytes(b'APP-RELEASE-MANIFEST-V2\0'+bytes.fromhex(digest))
+                  subprocess.run(['/usr/bin/openssl','dgst','-sha256','-sign',str(key),'-passin','pass:','-sigopt','rsa_padding_mode:pss','-sigopt','rsa_pss_saltlen:32','-out',str(sig),str(msg)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=True)
+                  b=sig.read_bytes()
+                  if len(b)!=384:raise ValueError()
+                  result={'schema':2,'manifest_digest':digest,'sequence':int(sequence),'signature_b64':base64.b64encode(b).decode('ascii')}
+              # Only public digest, sequence, and detached signature.
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:f.write(json.dumps(result,sort_keys=True)+'\n')
+          except Exception:raise SystemExit('REFUSED_SIGNER_OPERATION') from None
+          PY
